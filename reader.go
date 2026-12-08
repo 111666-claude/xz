@@ -103,10 +103,16 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 			if r.SingleStream {
 				data := make([]byte, 1)
 				_, err = io.ReadFull(r.xz, data)
-				if err != io.EOF {
-					return n, errUnexpectedData
+				if err == io.EOF {
+					return n, io.EOF
 				}
-				return n, io.EOF
+				if err != nil {
+					// An actual I/O error from the underlying
+					// reader must not be misreported as
+					// unexpected data.
+					return n, err
+				}
+				return n, errUnexpectedData
 			}
 			for {
 				r.sr, err = r.ReaderConfig.newStreamReader(r.xz)

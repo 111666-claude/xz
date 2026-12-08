@@ -336,6 +336,101 @@ func TestReaderSingleStream(t *testing.T) {
 	}
 }
 
+// errSourceFault is a custom error used to verify that I/O errors of the
+// underlying reader are propagated across stream boundaries.
+var errSourceFault = errors.New("xz test: source fault")
+
+// faultReader returns errSourceFault once the wrapped data is exhausted.
+type faultReader struct {
+	r io.Reader
+}
+
+func (fr *faultReader) Read(p []byte) (n int, err error) {
+	n, err = fr.r.Read(p)
+	if err == io.EOF {
+		err = errSourceFault
+	}
+	return n, err
+}
+
+func writeOKStream(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := NewWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestReaderStreamBoundarySourceFault(t *testing.T) {
+	stream := writeOKStream(t)
+	for _, tc := range []struct {
+		name   string
+		config ReaderConfig
+	}{
+		{"single", ReaderConfig{SingleStream: true}},
+		{"concatenated", ReaderConfig{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &faultReader{r: bytes.NewReader(stream)}
+			r, err := tc.config.NewReader(src)
+			if err != nil {
+				t.Fatalf("NewReader error %s", err)
+			}
+			data, err := io.ReadAll(r)
+			if !errors.Is(err, errSourceFault) {
+				t.Fatalf("ReadAll error %v; want source fault", err)
+			}
+			if string(data) != "ok" {
+				t.Fatalf("ReadAll returned %q; want ok", data)
+			}
+			// A subsequent Read must neither repeat data nor loop.
+			n, err := r.Read(make([]byte, 1))
+			if n != 0 || !errors.Is(err, errSourceFault) {
+				t.Fatalf("Read after fault returned %d, %v", n, err)
+			}
+		})
+	}
+}
+
+func TestReaderSingleStreamBoundary(t *testing.T) {
+	stream := writeOKStream(t)
+	rc := ReaderConfig{SingleStream: true}
+
+	// Clean EOF right after the stream.
+	r, err := rc.NewReader(bytes.NewReader(stream))
+	if err != nil {
+		t.Fatalf("NewReader error %s", err)
+	}
+	data, err := io.ReadAll(r)
+	if err != nil || string(data) != "ok" {
+		t.Fatalf("ReadAll returned %q, %v; want ok, nil", data, err)
+	}
+
+	// Trailing zero bytes are still unexpected data in single-stream mode.
+	for _, pad := range [][]byte{{0}, {0, 0, 0, 0}} {
+		r, err = rc.NewReader(bytes.NewReader(append(append([]byte(nil), stream...), pad...)))
+		if err != nil {
+			t.Fatalf("NewReader error %s", err)
+		}
+		data, err = io.ReadAll(r)
+		if err != errUnexpectedData {
+			t.Fatalf("ReadAll with %d trailing zero bytes returned %v; want %v",
+				len(pad), err, errUnexpectedData)
+		}
+		if string(data) != "ok" {
+			t.Fatalf("ReadAll returned %q; want ok", data)
+		}
+	}
+}
+
 func TestReaderMultipleStreams(t *testing.T) {
 	data, err := ioutil.ReadFile("fox.xz")
 	if err != nil {
